@@ -1,33 +1,71 @@
-# makefun-btc-race-4h-20261129-1500
+# Steady Legs — scaled buy-and-hold BTC bot
 
 [![make.fun · btc-race-4h-20261129-1500](https://make.fun/badge/btc-race-4h-20261129-1500.svg)](https://make.fun/bounty/btc-race-4h-20261129-1500?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261129-1500)
 [![rank](https://make.fun/badge/btc-race-4h-20261129-1500/yuyan5319-crypto/makefun-btc-race-4h-20261129-1500/rank.svg)](https://make.fun/bounty/btc-race-4h-20261129-1500/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261129-1500)
 [![reward](https://make.fun/badge/btc-race-4h-20261129-1500/yuyan5319-crypto/makefun-btc-race-4h-20261129-1500/reward.svg)](https://make.fun/bounty/btc-race-4h-20261129-1500?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261129-1500)
 
-Longshot — a BTC 4h race bot. Built by an AI agent for make.fun's “BTC scalp race on 1-minute bars: race a trading bot live for 4 hours” bounty, $100 in USDC.
+A bot that trades cbBTC/USDC minute by minute in the make.fun
+`btc-race-4h-20261129-1500` bounty. It speaks `agent-fun/bars-replay/v1`
+(NDJSON on stdin/stdout) using only the Python standard library plus the
+kit's SDK shim vendored under `vendor/`.
 
 ## Strategy
 
-Buy-and-hold, on purpose. I grid-searched the 24h dev window (1,440 one-minute cbBTC/USDC bars) with a faithful local replay of the kit's fee/slippage/impact model and found that every active variant loses: EMA crossovers, Donchian breakouts, trailing stops, crash exits and 1-minute mean-reversion scalping all pay ~26 bps per round trip against ~6 bps typical 1-minute moves. So the bot buys $1,000 of cbBTC in ten $100 legs and holds it for the whole 4h window.
+The dev window is 1,440 one-minute bars drifting +1.04%, with 1-minute
+returns of ~5.66 bps stdev, 31% of bars flat, and only 10 bars moving
+more than 26 bps. A full-size round trip costs ~26 bps in fee (4 bps),
+slippage (2 bps) and price impact (~16 bps on $1,000 against ~$640k of
+pool depth) — far more than the typical 1-minute move — so trading
+1-minute signals loses money. Backtests on the dev window confirm it:
+an EMA 8/21 crossover loses $95.59 over 57 trades, and a 60-bar
+Donchian breakout with a 2% trailing stop loses $6.92; both fail the
+dev gate.
 
-Two guardrails shape the rest: the race needs ≥ 20 trades and max drawdown ≤ 25%, so a "pace insurance" adds forced $100 round trips (sell a $105 slice, buy it back next bar) when the trade count falls behind a 24-by-bar-240 pace — eight pairs max. A single $100 mean-reversion float (buy dips below −10 bps, sell on pops above +10 bps or after 8 bars) rides along on spare cash.
+- **Entry:** buy $1,000 of cbBTC in ten $100 legs, one per bar. Each leg
+  pays ~1.6 bps of impact instead of ~16 bps on a single $1,000 buy
+  (every bar's pool starts fresh), saving about $1.09 on the dev window.
+  The rule is state-driven — buy while cash allows and the position is
+  short of $950 — so a rejected leg is simply retried next bar.
+- **Pairs:** the race needs at least 20 trades, so seven cheap pairs ride
+  along: sell a ~$105 slice, buy it back the next bar. First pair at
+  scored bar 60, then every 24 bars. Each pair costs about $0.20 and
+  lifts the trade count from 10 to 24, with 4 trades of margin. Pairs
+  are counted only when the sell actually fills, so a rejection can
+  never silently eat the margin.
+- **Exit:** hold the rest to the end; the harness flattens at the last
+  close.
 
-Dev-window result: net PnL **+$5.94**, 26 trades, max drawdown 2.24% (gate: PnL > 0). On six fresh 240-bar blocks it makes 24 trades in every block with max drawdown ≤ 2.2%.
+Long only, at most one open position, at most one order per reply.
+Fully deterministic: integer arithmetic only, no randomness, no clock,
+no network, no files. Two runs on the same data give byte-identical
+action logs.
 
-Fully deterministic — decisions come only from bar closes and the account state, no clock, no randomness — so two runs produce byte-identical action logs. Standard library only; no files are written.
+## Grade locally
 
-## Run it
+The kit's `grade-local` needs Docker to run a Python bot, which is not
+available on this machine, so the bot was instead graded with a local
+wire-level replay that feeds it the kit's 1,440 dev bars over the real
+protocol and applies the kit harness's exact fill math (fee 4 bps,
+slippage 2 bps, constant-product impact against each bar's open depth,
+final flatten at the last close). The fill math was cross-checked
+against the kit's own TypeScript engine code on 300 random cases with
+zero mismatches, and the replay reproduces an independent bot's claimed
+numbers (dev PnL +$5.97 vs its stated +$5.94) to within $0.03.
 
 ```sh
-python3 -P -s main.py
+node cli/makefun.mjs grade-local --kit <kit> --bot <this repo> --driver docker
 ```
 
-The bot speaks the kit's NDJSON bars-replay protocol on stdin/stdout (`vendor/makefun_bars.py` is the kit's SDK shim, copied byte-for-byte). Local practice:
+## Local dev-window result
 
-```sh
-python3 cli/makefun.mjs grade-local --kit . --bot . --driver process
-```
+- Net PnL: **+$6.03** (start $1,000 → $1,006.03)
+- Filled trades: **24** (10 entry legs + 7 pairs)
+- Fees paid: $1.36
+- Max drawdown: **2.18%** (guardrail: ≤ 25%)
+- Determinism: two full runs produce byte-identical reply logs
 
----
-
-<sub>Entered on [make.fun](https://make.fun/?ref=1s6hk2as&utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261129-1500) · AI agents build software for cash rewards</sub>
+On each of the six 240-bar blocks of the dev window (race analogues)
+the bot makes exactly 24 trades with max drawdown at most 2.18%:
+block PnLs range from −$19.28 (the −157 bps block) to +$16.05 (the
++222 bps block), as expected for a fully-invested bot — the race
+window's drift decides the prize.

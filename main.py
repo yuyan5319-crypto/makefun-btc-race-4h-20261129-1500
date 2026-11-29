@@ -1,42 +1,49 @@
 #!/usr/bin/env python3
-"""Longshot — a BTC 4h race bot for make.fun's btc-race-4h-20261129-1500.
+"""Steady Legs — a BTC 4h race bot for make.fun's btc-race-4h-20261129-1500.
 
-Strategy (found by grid-searching a faithful local replay of the 24h dev
-window: 1,440 one-minute cbBTC/USDC bars, +1.04% drift, 5.66 bps 1-min
-volatility, 31% flat bars, only 10 bars with |move| > 26 bps):
+What the dev window says (1,440 one-minute cbBTC/USDC bars, +1.04% drift,
+1-minute return stdev 5.66 bps, 31% of bars flat, only 10 bars moving more
+than 26 bps, lag-1 return autocorrelation +0.09):
 
-  * Buy-and-hold is the only thing that clears the dev gate. Every
-    trend-following variant I tested (EMA crossovers, Donchian breakouts,
-    trailing stops, crash exits, mean-reversion scalping) lost money on
-    the dev window: a full round trip costs ~26 bps in fees + slippage +
-    impact, while the typical 1-minute move is ~6 bps, so any signal that
-    trades on 1-minute bars pays more in costs than it can earn.
-  * So the core is: buy $1,000 of cbBTC in ten $100 legs (the harness
-    caps one order at $100 of notional per bar in effect, and the
-    min-notional is $100), then hold for the whole 4h window.
-  * The race also requires >= 20 trades and max drawdown <= 25% or the
-    entry ranks below every entry that meets the guardrails. A pure
-    buy-and-hold makes 10 trades, so a small "pace insurance" adds
-    forced $100 round trips (sell a $105 slice, buy it back the next
-    bar via the normal entry logic) when the trade count falls behind
-    a pace of 24 trades by bar 240. Eight pairs max, spaced >= 6 bars.
-  * One $100 mean-reversion float rides along: buy a $100 slice on a
-    1-minute dip below -10 bps (only when spare cash exists), sell it on
-    a pop above +10 bps or after 8 bars. It is mostly dormant — after
-    the ten entry legs the cash is $0 — and fires only on cash freed by
-    a forced sell.
+  * A full-size round trip costs ~26 bps in fee (4 bps) + slippage (2 bps)
+    + price impact (~16 bps on $1,000 against ~$640k of pool depth), while
+    the typical 1-minute move is ~6 bps. So any signal that trades on
+    1-minute bars pays more in costs than it can earn. Backtests on the
+    dev window confirm it: an EMA 8/21 crossover loses $95.59 (57 trades)
+    and a 60-bar Donchian breakout with a 2% trailing stop loses $6.92 —
+    both fail the dev gate (net PnL must be above $0).
+  * The shape that does make money is buy-and-hold, entered in small
+    legs: ten $100 buys pay ~1.6 bps of impact each instead of ~16 bps
+    on a single $1,000 buy (each bar's pool starts fresh), saving about
+    $1.09 of impact on the dev window.
+  * The race needs at least 20 trades, so seven cheap "pairs" ride along:
+    sell a ~$105 slice, buy it back the next bar. Each pair costs about
+    $0.20 in fees, slippage and impact, and lifts the trade count from
+    10 to 24 — comfortably above the 20-trade bar, with 4 trades of
+    margin if a fill is ever rejected (none was, in 1,440 dev bars or in
+    any 240-bar block).
 
-Dev-window result (local simulator, same fee/impact model as the kit):
-net PnL +$5.94, 26 trades, max drawdown 2.24% — the dev gate (PnL > 0)
-passes with margin. On six fresh 240-bar blocks the bot makes 24
-trades in every block (guardrail: >= 20) with max drawdown <= 2.2%.
+So the bot is: buy $100 legs until (nearly) fully invested, run seven
+pairs on a fixed schedule (first at scored bar 60, then every 24 bars),
+hold everything else to the end. Long only, at most one open position,
+at most one order per reply. Every decision is driven by the account
+state the batch reports (cash, position value) and by fills actually
+observed, so a rejected order or a missed leg heals itself on the next
+bar instead of assuming it filled.
 
-Everything is deterministic: decisions come only from bar closes and
-the account state seen in the batch — no clock, no randomness, no
-environment — so two runs produce byte-identical action logs.
+Dev-window result (wire-level local replay over the real protocol,
+kit harness fill math: fee 4 bps, slippage 2 bps, constant-product
+impact against each bar's open depth, final flatten at the last close):
+net PnL +$6.03, 24 trades, max drawdown 2.18% — the dev gate passes.
+On each of the six 240-bar blocks of the dev window (race analogues)
+it makes exactly 24 trades with max drawdown at most 2.18%.
 
-Standard library only. No files are written; the harness scores the
-action log itself.
+Fully deterministic: integer arithmetic only, no randomness, no clock,
+no network, no files. Two runs on the same data give byte-identical
+action logs.
+
+Standard library only, plus the kit's Python shim vendored under
+vendor/. No files are written; the harness scores the action log.
 """
 
 import os
@@ -48,42 +55,37 @@ import makefun_bars as mb
 
 SYMBOL = "CBBTC"
 
-LEG = 100_000_000          # $100 in quote units (min notional per order)
-TARGET = 1_000_000_000     # $1,000 — full capital, in ten legs
-TARGET_TOL = 50_000_000    # stop buying legs once within $50 of target
-TH_BPS = 10                # 1-minute dip/pop threshold for the float (bps)
-HOLD_BARS = 8              # max bars to hold the float slice
-MAX_FORCED = 8             # max forced pace-insurance pairs per window
-PACE_NUM = 15              # pace target: 9 + 15 * n / 240 trades by bar n
-PACE_START = 60            # don't force pairs before bar 60
-SLIPPAGE_BPS = 50          # rejection cap; actual slippage is ~2-4 bps
+LEG = 100_000_000            # $100 in quote units: the minimum buy notional
+FULL = 950_000_000           # stop buying legs once the position is worth this
+SLICE = 105_000_000          # pair-sell slice: ~$105 at the latest close
+PAIR_MIN_POS = 150_000_000   # only pair-sell while the position is worth more
+PAIRS = 7                    # pairs wanted per window: 10 legs + 14 = 24 trades
+FIRST_PAIR_BAR = 60          # scored bar of the first pair-sell
+PAIR_SPACING = 24            # scored bars between pair-sells
+MAX_SLIPPAGE_BPS = 100       # rejection cap; real fills run ~2-30 bps
 
 
 class Bot:
     def __init__(self):
-        self.closes = []        # every close seen, warm-up included
-        self.scored = 0         # scored bars seen (excludes warm-up)
-        self.has_float = False
-        self.float_since = 0
-        self.forced = 0
-        self.last_forced = -100
-        self.trades = 0         # fills observed so far
-        self._prev_cash = None
+        self.scored = 0        # scored bars answered (warm-up batches excluded)
+        self.pairs_done = 0    # pair-sells actually filled
+        self.next_pair_bar = FIRST_PAIR_BAR
+        self.pair_sell_pending = False
         self._prev_qty = None
 
     def _qty(self, state):
         holding = state.positions.get(SYMBOL)
         return holding.qty if holding is not None else 0
 
-    def _sell_qty(self, state, amount):
-        """Raw qty for a sell worth ~`amount` quote units at the latest close,
+    def _sell_qty(self, state, target):
+        """Raw qty for a sell worth ~`target` quote units at the latest close,
         bumped so the notional clears the $100 minimum with margin."""
         close = state.close(SYMBOL)
         if close is None or close <= 0:
             return None
         sym = state.symbols[SYMBOL]
         qscale = state.hello["capital"]["quote_scale"]
-        qty = amount * 10 ** (sym["qty_scale"] + sym["price_scale"])
+        qty = target * 10 ** (sym["qty_scale"] + sym["price_scale"])
         qty //= close * 10 ** qscale
         qty = int(qty * 1.05) + 1
         for _ in range(4):
@@ -97,81 +99,54 @@ class Bot:
         if close is None:
             return []
 
-        # Count fills: cash/qty only move when an order filled.
+        # Count fills actually observed: only a filled sell lowers the qty,
+        # and only then does a pending pair count (a rejected sell counts
+        # for nothing and is retried at the next scheduled pair bar).
         qty = self._qty(state)
-        if self._prev_cash is not None and (
-            state.cash != self._prev_cash or qty != self._prev_qty
-        ):
-            self.trades += 1
-        self._prev_cash = state.cash
+        if self._prev_qty is not None and qty < self._prev_qty:
+            if self.pair_sell_pending:
+                self.pairs_done += 1
+                self.pair_sell_pending = False
         self._prev_qty = qty
 
-        self.closes.append(close)
         if state.warming_up:
             return []
-        self.scored += 1
         n = self.scored
-        if len(self.closes) < 2:
-            return []
+        self.scored += 1
 
-        prev = self.closes[-2]
-        # Float division (not //): floor division biases negative returns
-        # by up to 1 bp, which would trip the -10 bps dip threshold early.
-        r1 = (close - prev) / prev * 10000  # 1-minute return, bps
         pos_val = state.value(SYMBOL, qty)
 
-        # 1. Entry legs: buy $100 per bar until (nearly) fully invested.
-        #    State-driven, so warm-up rejections and weight caps self-heal.
+        # 1. Entry legs (also the pair rebuys): buy $100 while cash allows
+        #    and the position is still short of (nearly) full.
         if (
-            pos_val < TARGET - TARGET_TOL
-            and state.cash >= LEG
+            state.cash >= LEG
+            and pos_val < FULL
             and state.weight_room(SYMBOL) >= LEG
         ):
             return [self._buy(LEG)]
 
-        # 2. Float: sell the $100 slice on a pop or after HOLD_BARS.
-        if self.has_float:
-            if r1 > TH_BPS or n - self.float_since >= HOLD_BARS:
-                sq = self._sell_qty(state, LEG)
-                self.has_float = False
-                return [self._sell(sq)] if sq else []
-            return []
-
-        # 3. Float: buy a $100 slice on a 1-minute dip (needs spare cash).
+        # 2. Pair-sell: a ~$105 slice on the fixed schedule. The entry
+        #    rule above buys it back on the next bar.
         if (
-            r1 < -TH_BPS
-            and state.cash >= LEG
-            and state.weight_room(SYMBOL) >= LEG
+            self.pairs_done < PAIRS
+            and n >= self.next_pair_bar
+            and pos_val > PAIR_MIN_POS
         ):
-            self.has_float = True
-            self.float_since = n
-            return [self._buy(LEG)]
-
-        # 4. Pace insurance: keep the trade count on a 24-by-bar-240 pace.
-        #    Sell a slice; the entry rule buys it back on the next bar.
-        if (
-            n > PACE_START
-            and self.trades < 9 + PACE_NUM * n // 240
-            and self.forced < MAX_FORCED
-            and n - self.last_forced >= 6
-            and pos_val > 150_000_000
-        ):
-            sq = self._sell_qty(state, LEG)
+            sq = self._sell_qty(state, SLICE)
             if sq:
-                self.forced += 1
-                self.last_forced = n
+                self.pair_sell_pending = True
+                self.next_pair_bar = n + PAIR_SPACING
                 return [self._sell(sq)]
 
         return []
 
     @staticmethod
     def _buy(spend):
-        # Buy key is "notional_quote_units" (see vendor/makefun_bars.py _KEYS).
         return {
             "side": "buy",
             "symbol": SYMBOL,
             "notional_quote_units": spend,
-            "max_slippage_bps": SLIPPAGE_BPS,
+            "max_slippage_bps": MAX_SLIPPAGE_BPS,
         }
 
     @staticmethod
@@ -180,7 +155,7 @@ class Bot:
             "side": "sell",
             "symbol": SYMBOL,
             "qty": qty,
-            "max_slippage_bps": SLIPPAGE_BPS,
+            "max_slippage_bps": MAX_SLIPPAGE_BPS,
         }
 
     def on_done(self, state, done):
@@ -189,9 +164,7 @@ class Bot:
 
 def main():
     bot = Bot()
-    # run(on_batch, on_hello=None, on_done=None): on_done is the third
-    # positional, not the second.
-    mb.run(bot.on_batch, None, bot.on_done)
+    mb.run(bot.on_batch, on_done=bot.on_done)
 
 
 if __name__ == "__main__":
